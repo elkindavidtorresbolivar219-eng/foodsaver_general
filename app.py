@@ -3,7 +3,7 @@ import os
 from datetime import date, timedelta
 from functools import wraps
 
-from flask import Flask,Response, jsonify, render_template, request, session
+from flask import Flask, Response, jsonify, render_template, request, session
 from psycopg2 import errors as pg_errors
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -77,6 +77,16 @@ def inicializar():
            )"""
     )
 
+    # Comprobantes (foto) de compras a crédito y pagos a proveedores
+    db.ejecutar(
+        """CREATE TABLE IF NOT EXISTS comprobantes_proveedor (
+               movimiento_id BIGINT PRIMARY KEY
+                   REFERENCES movimientos_proveedor(id) ON DELETE CASCADE,
+               foto BYTEA NOT NULL,
+               foto_tipo VARCHAR(50) NOT NULL
+           )"""
+    )
+
     total = db.consultar_uno("SELECT COUNT(*) AS total FROM usuarios")["total"]
     if total == 0:
         iniciales = [
@@ -146,6 +156,7 @@ def restablecer():
         return error("No se puede restablecer esta cuenta desde este formulario.", 403)
 
     return jsonify({"ok": True})
+
 
 # RUTAS DE GESTIÓN DE USUARIOS (RF 2)
 @app.get("/api/usuarios")
@@ -259,6 +270,8 @@ def usuarios_eliminar(uid):
     if not eliminada:
         return error("La cuenta no existe o no tienes permiso para eliminarla.", 403)
     return jsonify({"ok": True})
+
+
 # RUTAS DE PROVEEDORES
 @app.get("/api/proveedores")
 @login_requerido
@@ -356,6 +369,7 @@ def proveedores_eliminar(pid):
 
     return jsonify({"ok": True, "mensaje": "Proveedor eliminado correctamente."})
 
+
 # rutas del crud para categorias
 
 @app.get("/api/categorias")
@@ -364,6 +378,7 @@ def categorias_listar():
     return jsonify(
         db.consultar("SELECT id, nombre FROM categorias ORDER BY id")
     )
+
 
 # crear y modificar categoria
 @app.post("/api/categorias")
@@ -412,6 +427,7 @@ def categorias_guardar():
     except pg_errors.UniqueViolation:
         return error("Esta categoría ya está registrada.", 409)
 
+
 # eliminar categoria
 @app.post("/api/categorias/<int:cid>/eliminar")
 @login_requerido
@@ -455,6 +471,7 @@ def categorias_eliminar(cid):
     except pg_errors.ForeignKeyViolation:
         return error("No se pudo eliminar la categoría.", 409)
 
+
 # RUTAS DE ALIMENTOS E INVENTARIO (RF 3)
 @app.get("/api/alimentos")
 @login_requerido
@@ -483,11 +500,11 @@ def alimentos_guardar():
     cantidad = entero(d.get("cantidad"), 0)
     precio = entero(d.get("precio"), 0)
 
-    try:      
+    try:
         vencimiento = date.fromisoformat(d.get("vencimiento") or "")
     except (ValueError, TypeError):
         return error("La fecha de vencimiento no es válida.")
-    
+
     if vencimiento <= date.today():
         return error("La fecha de vencimiento debe ser a partir de mañana.")
     if not nombre or not categoria:
@@ -606,7 +623,7 @@ def sedes_listar():
         return jsonify([])
 
 
-# RUTAS DE CONTABILIDAD 
+# RUTAS DE CONTABILIDAD
 @app.get("/api/contabilidad")
 @login_requerido
 def contabilidad_listar():
@@ -646,6 +663,7 @@ def cerrar_turno_ventas():
 
     return jsonify({"ok": True})
 
+
 @app.post("/api/contabilidad")
 @login_requerido
 def contabilidad_registrar():
@@ -674,7 +692,11 @@ def contabilidad_registrar():
             )
     return jsonify({"ok": True, "mensaje": "Operación contable registrada correctamente."})
 
-# RUTAS DE BILLETERAS DE PROVEEDORES
+
+# RUTAS DE BILLETERAS DE PROVEEDORES (solo lectura)
+# Nota: se eliminó el POST /api/saldos-proveedores porque permitía registrar
+# compras y pagos SIN comprobante. Usa /api/saldos/compra-proveedor y
+# /api/saldos/pago-proveedor, que sí lo exigen.
 @app.get("/api/saldos-proveedores")
 @login_requerido
 def saldos_proveedores_listar():
@@ -702,40 +724,6 @@ def saldos_proveedores_movimientos():
     ))
 
 
-@app.post("/api/saldos-proveedores")
-@login_requerido
-def saldos_proveedores_registrar():
-    d = datos_json()
-    pid = entero(d.get("proveedor_id"), 1)
-    monto = entero(d.get("monto"), 1)
-    tipo = d.get("tipo")
-    concepto = (d.get("concepto") or "").strip()
-
-    if not pid or not monto:
-        return error("Proveedor y monto (mayor a 0) son obligatorios.")
-    if tipo not in ("Compra", "Pago"):
-        return error("Tipo de movimiento no válido.")
-
-    with db.cursor() as cur:
-        cur.execute("SELECT id FROM proveedores WHERE id = %s FOR UPDATE", (pid,))
-        if not cur.fetchone():
-            return error("El proveedor no existe.", 404)
-
-        if tipo == "Pago":
-            cur.execute(
-                """SELECT COALESCE(SUM(CASE WHEN tipo = 'Compra' THEN monto ELSE -monto END), 0) AS deuda
-                   FROM movimientos_proveedor WHERE proveedor_id = %s""",
-                (pid,),
-            )
-            if monto > cur.fetchone()["deuda"]:
-                return error("El pago supera la deuda actual con este proveedor.")
-
-        cur.execute(
-            "INSERT INTO movimientos_proveedor (proveedor_id, tipo, monto, concepto) VALUES (%s, %s, %s, %s)",
-            (pid, tipo, monto, concepto or ("Compra a crédito" if tipo == "Compra" else "Pago de deuda")),
-        )
-    return jsonify({"ok": True, "mensaje": "Movimiento registrado correctamente."})
-
 # RUTAS DE SALDOS (admin, trabajadores y proveedores)
 
 def contador_o_admin(funcion):
@@ -762,6 +750,33 @@ def saldo_trabajador_cur(cur, uid):
         (uid,),
     )
     return cur.fetchone()["s"]
+
+
+MAX_COMPROBANTE = 2 * 1024 * 1024  # el navegador ya envía ~400 KB; esto es un tope de seguridad
+
+
+def leer_comprobante():
+    """Devuelve (contenido, tipo, respuesta_error). La foto es obligatoria."""
+    archivo = request.files.get("comprobante")
+    if not archivo or not archivo.filename:
+        return None, None, error("La foto del comprobante es obligatoria.")
+
+    contenido = archivo.read()
+    if not contenido:
+        return None, None, error("La foto del comprobante está vacía.")
+    if len(contenido) > MAX_COMPROBANTE:
+        return None, None, error("El comprobante no puede pesar más de 2 MB.")
+
+    # Se verifica el contenido real, no solo lo que dice el navegador
+    if contenido.startswith(b"\xff\xd8\xff"):
+        tipo = "image/jpeg"
+    elif contenido.startswith(b"\x89PNG\r\n\x1a\n"):
+        tipo = "image/png"
+    elif contenido[:4] == b"RIFF" and contenido[8:12] == b"WEBP":
+        tipo = "image/webp"
+    else:
+        return None, None, error("El comprobante debe ser una imagen válida.")
+    return contenido, tipo, None
 
 
 @app.get("/api/saldos")
@@ -803,14 +818,16 @@ def saldos_resumen():
 @solo_admin
 def saldos_movimientos():
     return jsonify(db.consultar(
-        """SELECT to_char(fecha, 'DD/MM/YYYY HH24:MI') AS fecha, concepto, cuenta, tipo, monto, sube
+        """SELECT to_char(fecha, 'DD/MM/YYYY HH24:MI') AS fecha, concepto, cuenta, tipo, monto, sube, comprobante_id
            FROM (
                SELECT m.fecha, m.concepto,
                       'Proveedor: ' || p.nombre AS cuenta,
                       CASE m.tipo WHEN 'Compra' THEN 'Deuda aumentó (+)' ELSE 'Pago realizado (-)' END AS tipo,
                       m.monto,
                       (m.tipo = 'Compra') AS sube,
-                      m.id AS orden
+                      m.id AS orden,
+                      (SELECT c.movimiento_id FROM comprobantes_proveedor c
+                        WHERE c.movimiento_id = m.id) AS comprobante_id
                FROM movimientos_proveedor m
                JOIN proveedores p ON p.id = m.proveedor_id
                UNION ALL
@@ -820,7 +837,8 @@ def saldos_movimientos():
                       CASE s.tipo WHEN 'Ingreso' THEN 'Ingreso (+)' ELSE 'Retiro (-)' END AS tipo,
                       s.monto,
                       (s.tipo = 'Ingreso') AS sube,
-                      s.id AS orden
+                      s.id AS orden,
+                      NULL::BIGINT AS comprobante_id
                FROM movimientos_saldo s
                LEFT JOIN usuarios u ON u.id = s.usuario_id
            ) t
@@ -915,23 +933,32 @@ def saldos_reporte():
 @app.post("/api/saldos/compra-proveedor")
 @contador_o_admin
 def saldos_compra_proveedor():
-    d = datos_json()
-    pid = entero(d.get("proveedor_id"), 1)
-    monto = entero(d.get("monto"), 1)
-    concepto = (d.get("concepto") or "").strip()
+    pid = entero(request.form.get("proveedor_id"), 1)
+    monto = entero(request.form.get("monto"), 1)
+    concepto = (request.form.get("concepto") or "").strip()
 
     if not pid or not monto:
         return error("Selecciona un proveedor e ingresa un monto mayor a 0.")
     if not concepto:
         return error("El concepto es obligatorio.")
 
+    foto, foto_tipo, fallo = leer_comprobante()
+    if fallo:
+        return fallo
+
     with db.cursor() as cur:
         cur.execute("SELECT id FROM proveedores WHERE id = %s FOR UPDATE", (pid,))
         if not cur.fetchone():
             return error("El proveedor no existe.", 404)
         cur.execute(
-            "INSERT INTO movimientos_proveedor (proveedor_id, tipo, monto, concepto) VALUES (%s, 'Compra', %s, %s)",
+            """INSERT INTO movimientos_proveedor (proveedor_id, tipo, monto, concepto)
+               VALUES (%s, 'Compra', %s, %s) RETURNING id""",
             (pid, monto, concepto),
+        )
+        mid = cur.fetchone()["id"]
+        cur.execute(
+            "INSERT INTO comprobantes_proveedor (movimiento_id, foto, foto_tipo) VALUES (%s, %s, %s)",
+            (mid, foto, foto_tipo),
         )
     return jsonify({"ok": True, "mensaje": "Deuda con el proveedor registrada."})
 
@@ -939,12 +966,15 @@ def saldos_compra_proveedor():
 @app.post("/api/saldos/pago-proveedor")
 @contador_o_admin
 def saldos_pago_proveedor():
-    d = datos_json()
-    pid = entero(d.get("proveedor_id"), 1)
-    monto = entero(d.get("monto"), 1)
+    pid = entero(request.form.get("proveedor_id"), 1)
+    monto = entero(request.form.get("monto"), 1)
 
     if not pid or not monto:
         return error("Selecciona un proveedor e ingresa un monto mayor a 0.")
+
+    foto, foto_tipo, fallo = leer_comprobante()
+    if fallo:
+        return fallo
 
     with db.cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(1, 0)")          # bloquea la caja del admin
@@ -965,14 +995,33 @@ def saldos_pago_proveedor():
             return error("El administrador no tiene saldo suficiente para este pago.")
 
         cur.execute(
-            "INSERT INTO movimientos_proveedor (proveedor_id, tipo, monto, concepto) VALUES (%s, 'Pago', %s, 'Pago de deuda')",
+            """INSERT INTO movimientos_proveedor (proveedor_id, tipo, monto, concepto)
+               VALUES (%s, 'Pago', %s, 'Pago de deuda') RETURNING id""",
             (pid, monto),
+        )
+        mid = cur.fetchone()["id"]
+        cur.execute(
+            "INSERT INTO comprobantes_proveedor (movimiento_id, foto, foto_tipo) VALUES (%s, %s, %s)",
+            (mid, foto, foto_tipo),
         )
         cur.execute(
             "INSERT INTO movimientos_saldo (cuenta, tipo, monto, concepto) VALUES ('admin', 'Retiro', %s, %s)",
             (monto, "Pago a proveedor: " + prov["nombre"]),
         )
     return jsonify({"ok": True, "mensaje": "Pago registrado y descontado del administrador."})
+
+
+@app.get("/api/saldos/comprobante/<int:mid>")
+@solo_admin
+def saldos_comprobante(mid):
+    fila = db.consultar_uno(
+        "SELECT foto, foto_tipo FROM comprobantes_proveedor WHERE movimiento_id = %s", (mid,)
+    )
+    if not fila:
+        return error("Comprobante no encontrado.", 404)
+    resp = Response(bytes(fila["foto"]), mimetype=fila["foto_tipo"])
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 @app.post("/api/saldos/ajuste")
@@ -1015,6 +1064,7 @@ def saldos_ajuste():
             (cuenta, uid, mov, monto, concepto),
         )
     return jsonify({"ok": True, "mensaje": "Saldo actualizado correctamente."})
+
 
 # RUTAS DE PLATOS (MENÚ)
 MAX_FOTO = 3 * 1024 * 1024  # 3 MB
@@ -1151,6 +1201,7 @@ def platos_editar(pid):
 def platos_eliminar(pid):
     db.ejecutar("DELETE FROM platos WHERE id = %s", (pid,))
     return jsonify({"ok": True})
+
 
 # EJECUCIÓN DE LA APLICACIÓN
 inicializar()
