@@ -10,12 +10,17 @@ function escapar(t) {
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// Acepta un objeto (se envía como JSON) o un FormData (el navegador pone el Content-Type)
 async function apiSaldos(url, cuerpo) {
     const opciones = { credentials: 'same-origin' };
     if (cuerpo) {
         opciones.method = 'POST';
-        opciones.headers = { 'Content-Type': 'application/json' };
-        opciones.body = JSON.stringify(cuerpo);
+        if (cuerpo instanceof FormData) {
+            opciones.body = cuerpo;
+        } else {
+            opciones.headers = { 'Content-Type': 'application/json' };
+            opciones.body = JSON.stringify(cuerpo);
+        }
     }
     const resp = await fetch(url, opciones);
     let datos = {};
@@ -94,14 +99,16 @@ function pintarSaldos(movimientos) {
             : '<tr><td colspan="3" style="text-align:center;">No hay trabajadores registrados.</td></tr>';
     }
 
-    // Historial
+    // Historial (con enlace al comprobante cuando existe)
     const tbody = document.getElementById('tablaHistorialSaldos');
     if (tbody) {
         tbody.innerHTML = movimientos.length
             ? movimientos.map(m => `
                 <tr>
                     <td>${escapar(m.fecha)}</td>
-                    <td>${escapar(m.concepto)}</td>
+                    <td>${escapar(m.concepto)}${m.comprobante_id
+                        ? ` <a href="/api/saldos/comprobante/${Number(m.comprobante_id)}" target="_blank" rel="noopener">📎 Ver comprobante</a>`
+                        : ''}</td>
                     <td><strong>${escapar(m.cuenta)}</strong></td>
                     <td style="color:${m.sube ? '#2e7d32' : '#d32f2f'}; font-weight:bold;">${escapar(m.tipo)}</td>
                     <td>${formatearMoneda(m.monto)}</td>
@@ -118,6 +125,150 @@ function alternarTrabajador() {
 }
 document.getElementById('cuentaAjuste')?.addEventListener('change', alternarTrabajador);
 
+// ---------- COMPROBANTE: compresión + tarjeta ----------
+function pesoLegible(bytes) {
+    return bytes >= 1048576
+        ? (bytes / 1048576).toFixed(1) + ' MB'
+        : Math.max(1, Math.round(bytes / 1024)) + ' KB';
+}
+
+// Reduce a máx. 1600 px por lado y JPEG; baja calidad/tamaño hasta pesar ≤ ~400 KB
+async function comprimirImagen(archivo, maxLado = 1600, maxBytes = 400 * 1024) {
+    if (!archivo.type.startsWith('image/')) throw new Error('Selecciona una imagen válida.');
+
+    const url = URL.createObjectURL(archivo);
+    let img;
+    try {
+        img = await new Promise((ok, fallo) => {
+            const i = new Image();
+            i.onload = () => ok(i);
+            i.onerror = () => fallo(new Error('No se pudo leer la imagen.'));
+            i.src = url;
+        });
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+
+    let escala = Math.min(1, maxLado / Math.max(img.naturalWidth, img.naturalHeight));
+    let blob = null;
+
+    for (let intento = 0; intento < 5; intento++) {
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * escala));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * escala));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff';                       // PNG con transparencia -> fondo blanco
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        for (let calidad = 0.8; calidad >= 0.45; calidad -= 0.1) {
+            blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', calidad));
+            if (blob && blob.size <= maxBytes) return blob;
+        }
+        escala *= 0.8;                                // sigue pesando mucho: reduce dimensiones
+    }
+    if (!blob) throw new Error('No se pudo comprimir la imagen.');
+    return blob;
+}
+
+// Tarjeta emergente. Resuelve true si el envío fue exitoso, false si se cancela.
+function pedirComprobante({ titulo, resumen, textoBoton, enviar }) {
+    return new Promise(resolve => {
+        const fondo = document.createElement('div');
+        fondo.className = 'cf-fondo';
+        fondo.innerHTML =
+            '<div class="cf-tarjeta" style="max-width:420px; width:92%;">' +
+              '<div class="cf-icono aviso">📎</div>' +
+              '<h3>' + escapar(titulo) + '</h3>' +
+              '<p>' + escapar(resumen) + '</p>' +
+              '<label style="display:block; text-align:left; margin:10px 0 6px; font-weight:bold;">' +
+                'Foto del comprobante <span style="color:#d32f2f;">*</span></label>' +
+              '<input type="file" class="cmp-archivo" accept="image/*" style="width:100%;">' +
+              '<div class="cmp-vista" hidden style="margin-top:10px;">' +
+                '<img class="cmp-img" alt="Vista previa del comprobante" ' +
+                     'style="max-width:100%; max-height:220px; border-radius:8px;">' +
+                '<br><small class="cmp-info" style="opacity:.75;"></small>' +
+              '</div>' +
+              '<small class="cmp-error" role="alert" style="display:block; color:#d32f2f; min-height:1.2em; margin-top:8px;"></small>' +
+              '<div class="cf-botones">' +
+                '<button type="button" class="cf-no">Cancelar</button>' +
+                '<button type="button" class="cf-si" disabled>' + escapar(textoBoton || 'Confirmar') + '</button>' +
+              '</div>' +
+            '</div>';
+        document.body.appendChild(fondo);
+
+        const $ = s => fondo.querySelector(s);
+        const archivo = $('.cmp-archivo'), vista = $('.cmp-vista'), img = $('.cmp-img');
+        const info = $('.cmp-info'), err = $('.cmp-error');
+        const btnOk = $('.cf-si'), btnNo = $('.cf-no');
+        let foto = null, urlVista = null, ocupado = false;
+
+        const cerrar = valor => {
+            document.removeEventListener('keydown', alEscape, true);
+            if (urlVista) URL.revokeObjectURL(urlVista);
+            fondo.remove();
+            resolve(valor);
+        };
+        const alEscape = e => {
+            if (e.key === 'Escape' && !ocupado) { e.stopImmediatePropagation(); cerrar(false); }
+        };
+        document.addEventListener('keydown', alEscape, true);
+
+        archivo.addEventListener('change', async () => {
+            const original = archivo.files[0];
+            foto = null;
+            btnOk.disabled = true;
+            err.textContent = '';
+            vista.hidden = true;
+            if (!original) return;
+
+            info.textContent = '';
+            err.textContent = 'Procesando imagen…';
+            try {
+                foto = await comprimirImagen(original);
+                if (urlVista) URL.revokeObjectURL(urlVista);
+                urlVista = URL.createObjectURL(foto);
+                img.src = urlVista;
+                info.textContent = `Original ${pesoLegible(original.size)} → comprimida ${pesoLegible(foto.size)}`;
+                vista.hidden = false;
+                err.textContent = '';
+                btnOk.disabled = false;
+            } catch (e) {
+                err.textContent = e.message;
+            }
+        });
+
+        btnOk.addEventListener('click', async () => {
+            if (!foto || ocupado) return;
+            ocupado = true;
+            btnOk.disabled = btnNo.disabled = archivo.disabled = true;
+            const textoOriginal = btnOk.textContent;
+            btnOk.textContent = 'Enviando…';
+            err.textContent = '';
+            try {
+                await enviar(foto);
+                cerrar(true);
+            } catch (e) {
+                // La tarjeta queda abierta con la foto ya cargada para reintentar
+                err.textContent = e.message;
+                ocupado = false;
+                btnOk.disabled = btnNo.disabled = archivo.disabled = false;
+                btnOk.textContent = textoOriginal;
+            }
+        });
+
+        btnNo.addEventListener('click', () => { if (!ocupado) cerrar(false); });
+        fondo.addEventListener('click', e => { if (e.target === fondo && !ocupado) cerrar(false); });
+        archivo.focus();
+    });
+}
+
+function nombreProveedor(idSelect) {
+    const sel = document.getElementById(idSelect);
+    return (sel.options[sel.selectedIndex]?.text || '').split(' (debes')[0];
+}
+// ---------- FIN COMPROBANTE ----------
+
 async function enviarSaldo(form, url, cuerpo) {
     try {
         await apiSaldos(url, cuerpo);
@@ -129,23 +280,58 @@ async function enviarSaldo(form, url, cuerpo) {
     }
 }
 
-// 1. Compra a crédito a un proveedor (aumenta SU deuda)
-document.getElementById('formCompraProveedor')?.addEventListener('submit', function (e) {
+// 1. Compra a crédito a un proveedor (aumenta SU deuda) -> exige comprobante
+document.getElementById('formCompraProveedor')?.addEventListener('submit', async function (e) {
     e.preventDefault();
-    enviarSaldo(this, '/api/saldos/compra-proveedor', {
-        proveedor_id: Number(document.getElementById('proveedorCompra').value) || null,
-        concepto: document.getElementById('descCompraProveedor').value.trim(),
-        monto: Number(document.getElementById('montoCompraProveedor').value)
+    const form = this;
+    const pid = document.getElementById('proveedorCompra').value;
+    const concepto = document.getElementById('descCompraProveedor').value.trim();
+    const monto = Number(document.getElementById('montoCompraProveedor').value);
+
+    const ok = await pedirComprobante({
+        titulo: 'Comprobante de la deuda',
+        resumen: `Deuda de ${formatearMoneda(monto)} con ${nombreProveedor('proveedorCompra')}`,
+        textoBoton: 'Registrar deuda',
+        enviar: foto => {
+            const fd = new FormData();
+            fd.append('proveedor_id', pid);
+            fd.append('concepto', concepto);
+            fd.append('monto', monto);
+            fd.append('comprobante', foto, 'comprobante.jpg');
+            return apiSaldos('/api/saldos/compra-proveedor', fd);
+        }
     });
+
+    if (ok) {
+        form.reset();
+        await cargarSaldos();
+    }
 });
 
-// 2. Pago a un proveedor (baja SU deuda y descuenta al admin)
-document.getElementById('formPagoProveedor')?.addEventListener('submit', function (e) {
+// 2. Pago a un proveedor (baja SU deuda y descuenta al admin) -> exige comprobante
+document.getElementById('formPagoProveedor')?.addEventListener('submit', async function (e) {
     e.preventDefault();
-    enviarSaldo(this, '/api/saldos/pago-proveedor', {
-        proveedor_id: Number(document.getElementById('proveedorPago').value) || null,
-        monto: Number(document.getElementById('montoPagoProveedor').value)
+    const form = this;
+    const pid = document.getElementById('proveedorPago').value;
+    const monto = Number(document.getElementById('montoPagoProveedor').value);
+
+    const ok = await pedirComprobante({
+        titulo: 'Comprobante del pago',
+        resumen: `Pago de ${formatearMoneda(monto)} a ${nombreProveedor('proveedorPago')}`,
+        textoBoton: 'Registrar pago',
+        enviar: foto => {
+            const fd = new FormData();
+            fd.append('proveedor_id', pid);
+            fd.append('monto', monto);
+            fd.append('comprobante', foto, 'comprobante.jpg');
+            return apiSaldos('/api/saldos/pago-proveedor', fd);
+        }
     });
+
+    if (ok) {
+        form.reset();
+        await cargarSaldos();
+    }
 });
 
 // 3. Ajuste manual (admin o un trabajador en particular)
